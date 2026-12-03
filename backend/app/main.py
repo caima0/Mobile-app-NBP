@@ -10,6 +10,7 @@ from app.api.health import router as health_router
 from app.core.config import Settings, get_settings
 from app.db.database import Database
 from app.security.passwords import Argon2PasswordHasher
+from app.security.tokens import JwtTokenProvider
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -21,6 +22,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         database = Database(settings.database_url)
         application.state.database = database
         application.state.password_hasher = Argon2PasswordHasher()
+        application.state.token_provider = JwtTokenProvider(
+            secret=settings.jwt_secret,
+            issuer=settings.jwt_issuer,
+            audience=settings.jwt_audience,
+            lifetime_minutes=settings.access_token_expire_minutes,
+        )
 
         try:
             yield

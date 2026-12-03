@@ -35,11 +35,11 @@ Implementacja aplikacji mobilnej pozostaje poza zakresem tej części.
 
 Architektura opisuje system docelowy.
 Obecnie zaimplementowano konfigurację aplikacji, połączenie PostgreSQL,
-migrację tabeli użytkowników, rejestrację z hashowaniem Argon2id
-oraz testy integracyjne rejestracji.
+migrację tabeli użytkowników, rejestrację z hashowaniem Argon2id,
+logowanie z tokenem JWT, chroniony odczyt własnego profilu
+oraz testy integracyjne rejestracji i uwierzytelniania.
 
-Logowanie, autoryzacja, portfele, integracja NBP i wymiana walut
-pozostają do implementacji.
+Portfele, integracja NBP i wymiana walut pozostają do implementacji.
 
 ## 4. Szkic architektury
 
@@ -159,6 +159,44 @@ Nie kopiuj ponownie pliku, jeśli .env już istnieje, aby nie nadpisać ustawie�
 W lokalnym .env ustaw niepuste POSTGRES_PASSWORD.
 Plik .env nie jest przechowywany w Git.
 
+Ustaw także NBP_JWT_SECRET na losowy sekret o długości co najmniej
+32 znaków. Poniższe polecenie uzupełnia puste pole lub dodaje brakujące,
+nie wyświetla sekretu i zachowuje istniejącą niepustą wartość:
+
+```bash
+python - <<'PY'
+from pathlib import Path
+import secrets
+
+path = Path(".env")
+lines = path.read_text().splitlines()
+key = "NBP_JWT_SECRET"
+matches = [
+    index for index, line in enumerate(lines)
+    if line.strip().startswith(f"{key}=")
+]
+
+if len(matches) > 1:
+    raise SystemExit("Duplicate NBP_JWT_SECRET entries; resolve manually.")
+
+if matches:
+    index = matches[0]
+    value = lines[index].split("=", 1)[1].strip()
+    if value not in ("", '""', "''"):
+        raise SystemExit("JWT secret already configured; file unchanged.")
+    lines[index] = f"{key}={secrets.token_urlsafe(48)}"
+else:
+    lines.append(f"{key}={secrets.token_urlsafe(48)}")
+
+path.write_text("\n".join(lines) + "\n")
+print("JWT secret configured; value not displayed.")
+PY
+```
+
+Pozostałe ustawienia JWT w .env.example określają wystawcę (issuer),
+odbiorcę (audience) i czas ważności tokenu — domyślnie 30 minut.
+Po zmianie konfiguracji uruchom API ponownie.
+
 ```bash
 docker compose up -d db
 docker compose ps
@@ -199,7 +237,9 @@ i wycofywane zewnętrzną transakcją.
 
 Zestaw testów jest przeznaczony do uruchamiania sekwencyjnego.
 Obejmuje rejestrację, normalizację loginu, zajęty login,
-walidację i bezpieczny format odpowiedzi.
+walidację, logowanie i dostęp do profilu z tokenem.
+Sprawdza odrzucenie tokenów brakujących, niepoprawnych, podrobionych,
+wygasłych oraz wskazujących nieistniejącego użytkownika.
 
 ### Zatrzymanie
 
@@ -267,9 +307,53 @@ Odpowiedź 422 dla błędnego żądania zawiera kod VALIDATION_ERROR
 oraz listę błędów z polami location, message i type.
 Wartości wejściowe nie są kopiowane do odpowiedzi błędu.
 
+### POST /api/v1/auth/login
+
+Żądanie ma pola login i password, jak przy rejestracji.
+Login jest normalizowany według tych samych reguł.
+Hasło przy logowaniu musi mieć od 1 do 128 znaków.
+
+Odpowiedź 200:
+
+```json
+{
+  "access_token": "<JWT>",
+  "token_type": "bearer"
+}
+```
+
+Nieznany login i niepoprawne hasło zwracają taką samą odpowiedź 401
+z kodem INVALID_CREDENTIALS i nagłówkiem WWW-Authenticate: Bearer.
+
+### GET /api/v1/auth/me
+
+Żądanie wymaga nagłówka:
+
+```text
+Authorization: Bearer <JWT>
+```
+
+W Swagger wykonaj login, skopiuj access_token, wybierz Authorize
+i wklej sam token. Następnie wywołaj GET /api/v1/auth/me.
+
+Odpowiedź 200 ma pola id, login i created_at — jak odpowiedź rejestracji.
+Użytkownik jest ustalany na podstawie zweryfikowanego sub tokenu,
+a jego istnienie jest ponownie sprawdzane w bazie.
+
+Brak tokenu, błędna podpisana zawartość, niepoprawna sygnatura,
+wygaśnięcie lub brak użytkownika powodują 401
+z kodem INVALID_ACCESS_TOKEN i nagłówkiem WWW-Authenticate: Bearer.
+
+JWT jest podpisywany algorytmem HS256. Weryfikacja obejmuje podpis,
+termin ważności, wystawcę, odbiorcę i wymagane pola tokenu.
+Token nie zawiera hasła ani hasha; jego zawartość nie jest szyfrowana.
+
 ## 12. Aktualne ograniczenia
 
-- Brak logowania, tokenów i kontroli dostępu do danych użytkownika.
+- Brak odświeżania i indywidualnego unieważniania tokenów.
+  Token dostępu wygasa zgodnie z konfiguracją.
+- Kontrola dostępu jest obecnie zaimplementowana dla własnego profilu;
+  pozostałe zasoby biznesowe jeszcze nie istnieją.
 - Brak portfela, zasileń, wymiany i historii operacji finansowych.
 - Brak integracji z NBP.
 - Mechanizmy odporności operacji finansowych są na etapie projektu.

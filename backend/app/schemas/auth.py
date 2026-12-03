@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -22,14 +22,13 @@ Login = Annotated[
 ]
 
 
-class RegisterRequest(BaseModel):
+class CredentialsRequest(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
         hide_input_in_errors=True,
     )
 
     login: Login
-    password: SecretStr = Field(min_length=8, max_length=128)
 
     @field_validator("login", mode="before")
     @classmethod
@@ -37,6 +36,19 @@ class RegisterRequest(BaseModel):
         if isinstance(value, str):
             return value.strip().lower()
         return value
+
+
+class RegisterRequest(CredentialsRequest):
+    password: SecretStr = Field(min_length=8, max_length=128)
+
+
+class LoginRequest(CredentialsRequest):
+    password: SecretStr = Field(min_length=1, max_length=128)
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
 
 
 class UserResponse(BaseModel):
