@@ -1,12 +1,18 @@
 from collections.abc import Iterator
 from typing import Annotated
 
-from fastapi import Depends, Request
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from app.core.exceptions import InvalidAccessTokenError
 from app.db.unit_of_work import SqlAlchemyUnitOfWork, UnitOfWork
+from app.schemas.auth import UserResponse
 from app.security.passwords import PasswordHasher
 from app.security.tokens import TokenProvider
 from app.services.auth import AuthService
+
+
+bearer_scheme = HTTPBearer(auto_error=False, bearerFormat="JWT")
 
 
 def get_unit_of_work(request: Request) -> Iterator[UnitOfWork]:
@@ -29,3 +35,30 @@ def get_auth_service(
     ],
 ) -> AuthService:
     return AuthService(unit_of_work, password_hasher)
+
+
+def get_current_user(
+    credentials: Annotated[
+        HTTPAuthorizationCredentials | None,
+        Depends(bearer_scheme),
+    ],
+    token_provider: Annotated[TokenProvider, Depends(get_token_provider)],
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> UserResponse:
+    unauthorized = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail={
+            "code": "INVALID_ACCESS_TOKEN",
+            "message": "A valid access token is required.",
+        },
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    if credentials is None:
+        raise unauthorized
+
+    try:
+        user_id = token_provider.verify(credentials.credentials)
+        return service.get_current_user(user_id)
+    except InvalidAccessTokenError:
+        raise unauthorized from None

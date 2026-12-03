@@ -2,7 +2,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from app.api.dependencies import get_auth_service, get_token_provider
+from app.api.dependencies import (
+    get_auth_service,
+    get_current_user,
+    get_token_provider,
+)
 from app.core.exceptions import InvalidCredentialsError, LoginAlreadyExistsError
 from app.schemas.auth import (
     LoginRequest,
@@ -57,3 +61,10 @@ def login(
         ) from None
 
     return TokenResponse(access_token=token_provider.issue(user.id))
+
+
+@router.get("/me", response_model=UserResponse)
+def read_current_user(
+    user: Annotated[UserResponse, Depends(get_current_user)],
+) -> UserResponse:
+    return user

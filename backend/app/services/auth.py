@@ -1,4 +1,7 @@
+from uuid import UUID
+
 from app.core.exceptions import (
+    InvalidAccessTokenError,
     InvalidCredentialsError,
     LoginAlreadyExistsError,
 )
@@ -55,5 +58,13 @@ class AuthService:
 
         if not password_matches:
             raise InvalidCredentialsError()
+
+        return UserResponse.model_validate(user)
+
+    def get_current_user(self, user_id: UUID) -> UserResponse:
+        user = self._uow.users.get_by_id(user_id)
+
+        if user is None:
+            raise InvalidAccessTokenError()
 
         return UserResponse.model_validate(user)
