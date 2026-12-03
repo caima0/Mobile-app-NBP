@@ -5,6 +5,7 @@ from fastapi import Depends, Request
 
 from app.db.unit_of_work import SqlAlchemyUnitOfWork, UnitOfWork
 from app.security.passwords import PasswordHasher
+from app.security.tokens import TokenProvider
 from app.services.auth import AuthService
 
 
@@ -15,6 +16,10 @@ def get_unit_of_work(request: Request) -> Iterator[UnitOfWork]:
 
 def get_password_hasher(request: Request) -> PasswordHasher:
     return request.app.state.password_hasher
+
+
+def get_token_provider(request: Request) -> TokenProvider:
+    return request.app.state.token_provider
 
 
 def get_auth_service(
