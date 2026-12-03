@@ -20,6 +20,15 @@ class Settings(BaseSettings):
     app_version: str = "0.1.0"
     debug: bool = False
 
+    jwt_secret: SecretStr = Field(min_length=32)
+    jwt_issuer: str = "nbp-exchange-api"
+    jwt_audience: str = "nbp-mobile"
+    access_token_expire_minutes: int = Field(
+        default=30,
+        ge=1,
+        le=1440,
+    )
+
     db_host: str = "127.0.0.1"
     db_port: int = Field(
         default=5433,
