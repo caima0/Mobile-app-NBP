@@ -8,11 +8,19 @@ from app.repositories.users import (
     SqlAlchemyUserRepository,
     UserRepository,
 )
+from app.repositories.wallets import (
+    SqlAlchemyWalletRepository,
+    WalletRepository,
+)
 
 
 class UnitOfWork(Protocol):
     @property
     def users(self) -> UserRepository:
+        ...
+
+    @property
+    def wallets(self) -> WalletRepository:
         ...
 
     def flush(self) -> None:
@@ -29,10 +37,15 @@ class SqlAlchemyUnitOfWork:
     def __init__(self, session: Session) -> None:
         self._session = session
         self._users = SqlAlchemyUserRepository(session)
+        self._wallets = SqlAlchemyWalletRepository(session)
 
     @property
     def users(self) -> UserRepository:
         return self._users
+
+    @property
+    def wallets(self) -> WalletRepository:
+        return self._wallets
 
     def flush(self) -> None:
         try:
