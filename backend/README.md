@@ -35,11 +35,11 @@ Implementacja aplikacji mobilnej pozostaje poza zakresem tej części.
 
 Architektura opisuje system docelowy.
 Obecnie zaimplementowano konfigurację aplikacji, połączenie PostgreSQL,
-migrację tabeli użytkowników, rejestrację z hashowaniem Argon2id,
-logowanie z tokenem JWT, chroniony odczyt własnego profilu
-oraz testy integracyjne rejestracji i uwierzytelniania.
+migracje tabel użytkowników i sald, rejestrację z hashowaniem Argon2id,
+logowanie z tokenem JWT, chroniony odczyt własnego profilu i portfela
+oraz testy integracyjne rejestracji, uwierzytelniania i izolacji portfeli.
 
-Portfele, integracja NBP i wymiana walut pozostają do implementacji.
+Zasilenia, integracja NBP i wymiana walut pozostają do implementacji.
 
 ## 4. Szkic architektury
 
@@ -240,6 +240,8 @@ Obejmuje rejestrację, normalizację loginu, zajęty login,
 walidację, logowanie i dostęp do profilu z tokenem.
 Sprawdza odrzucenie tokenów brakujących, niepoprawnych, podrobionych,
 wygasłych oraz wskazujących nieistniejącego użytkownika.
+Testy portfela sprawdzają własne salda, pusty portfel, dokładne kwoty,
+kolejność walut oraz brak dostępu do sald innego użytkownika.
 
 ### Zatrzymanie
 
@@ -348,13 +350,48 @@ JWT jest podpisywany algorytmem HS256. Weryfikacja obejmuje podpis,
 termin ważności, wystawcę, odbiorcę i wymagane pola tokenu.
 Token nie zawiera hasła ani hasha; jego zawartość nie jest szyfrowana.
 
+### GET /api/v1/wallet
+
+Żądanie wymaga nagłówka Authorization: Bearer <JWT>.
+Właściciel portfela jest ustalany z tokenu. Endpoint nie udostępnia
+wyboru innego właściciela przez parametr user_id.
+
+Przykładowa odpowiedź 200:
+
+```json
+{
+  "balances": [
+    {"currency": "EUR", "amount": "0.00"},
+    {"currency": "PLN", "amount": "125.50"}
+  ]
+}
+```
+
+Kwoty są przesyłane jako ciągi znaków, aby zachować dokładność Decimal.
+Salda są uporządkowane według kodu waluty.
+Przykładowe kwoty powyżej nie są automatycznie przyznawane użytkownikowi.
+
+Nowy użytkownik bez zapisanych sald otrzymuje:
+
+```json
+{"balances": []}
+```
+
+Odczyt nie tworzy ani nie zmienia sald.
+Brak poprawnego tokenu powoduje 401 z kodem INVALID_ACCESS_TOKEN.
+
+Tabela wallet_balances ma klucz złożony (user_id, currency),
+kwotę NUMERIC(20,2), kontrolę nieujemności i zakaz NaN.
+Kod waluty musi składać się z trzech wielkich liter ASCII.
+Lista walut obsługiwanych w operacjach finansowych zostanie określona
+przy implementacji tych operacji.
+
 ## 12. Aktualne ograniczenia
 
 - Brak odświeżania i indywidualnego unieważniania tokenów.
   Token dostępu wygasa zgodnie z konfiguracją.
-- Kontrola dostępu jest obecnie zaimplementowana dla własnego profilu;
-  pozostałe zasoby biznesowe jeszcze nie istnieją.
-- Brak portfela, zasileń, wymiany i historii operacji finansowych.
+- Kontrola dostępu obejmuje własny profil i odczyt własnego portfela.
+- Brak zasileń, wymiany i historii operacji finansowych.
 - Brak integracji z NBP.
 - Mechanizmy odporności operacji finansowych są na etapie projektu.
 - Modele i diagramy systemu docelowego wykraczają poza gotowy kod.
