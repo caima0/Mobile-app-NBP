@@ -35,11 +35,12 @@ Implementacja aplikacji mobilnej pozostaje poza zakresem tej części.
 
 Architektura opisuje system docelowy.
 Obecnie zaimplementowano konfigurację aplikacji, połączenie PostgreSQL,
-migracje tabel użytkowników i sald, rejestrację z hashowaniem Argon2id,
-logowanie z tokenem JWT, chroniony odczyt własnego profilu i portfela
-oraz testy integracyjne rejestracji, uwierzytelniania i izolacji portfeli.
+migracje tabel użytkowników, sald, operacji i historii, rejestrację z hashowaniem Argon2id,
+logowanie z tokenem JWT, chroniony odczyt własnego profilu i portfela,
+symulowane zasilenie PLN z zapisem operacji i historii
+oraz testy integracyjne, w tym powtórzeń i konkurencyjnych zasileń.
 
-Zasilenia, integracja NBP i wymiana walut pozostają do implementacji.
+Integracja NBP, wymiana walut i API odczytu historii pozostają do implementacji.
 
 ## 4. Szkic architektury
 
@@ -144,8 +145,8 @@ Backend zapobiega ponownemu wykonaniu tej samej operacji.
 ### Przygotowanie środowiska
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python3 -m venv ../.venv
+source ../.venv/bin/activate
 python -m pip install -r requirements-dev.txt
 ```
 
@@ -232,8 +233,11 @@ python -m pytest -q
 
 Testy wymagają działającego PostgreSQL i zastosowanych migracji.
 Korzystają z bazy wskazanej przez lokalną konfigurację.
-Zmiany każdego testu są izolowane przez SAVEPOINT
-i wycofywane zewnętrzną transakcją.
+Standardowe testy API izolują zmiany przez SAVEPOINT
+i wycofują je zewnętrzną transakcją.
+Testy konkurencyjnych zasileń używają osobnych połączeń
+i zatwierdzonego użytkownika testowego o losowym UUID.
+Ich fixture usuwa jego historię, operacje, salda i konto po teście.
 
 Zestaw testów jest przeznaczony do uruchamiania sekwencyjnego.
 Obejmuje rejestrację, normalizację loginu, zajęty login,
@@ -242,6 +246,9 @@ Sprawdza odrzucenie tokenów brakujących, niepoprawnych, podrobionych,
 wygasłych oraz wskazujących nieistniejącego użytkownika.
 Testy portfela sprawdzają własne salda, pusty portfel, dokładne kwoty,
 kolejność walut oraz brak dostępu do sald innego użytkownika.
+Testy zasileń sprawdzają walidację, autoryzację, powtórzenia,
+konflikt parametrów, limit salda, atomowy rollback oraz równoczesne
+duplikaty i niezależne żądania.
 
 ### Zatrzymanie
 
@@ -386,14 +393,69 @@ Kod waluty musi składać się z trzech wielkich liter ASCII.
 Lista walut obsługiwanych w operacjach finansowych zostanie określona
 przy implementacji tych operacji.
 
+### POST /api/v1/wallet/deposits
+
+Symulowane zasilenie własnego portfela PLN wymaga nagłówka
+Authorization: Bearer <JWT>.
+
+Żądanie:
+
+```json
+{
+  "operation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "amount": "100.00"
+}
+```
+
+Kwota musi być dodatnia i skończona, mieścić się w NUMERIC(20,2)
+oraz mieć najwyżej dwa istotne miejsca po przecinku.
+Właściciel i waluta PLN są ustalane przez serwer;
+dodatkowe pola żądania są odrzucane.
+
+Odpowiedź 201:
+
+```json
+{
+  "operation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "transaction_id": "27f15e8e-0bcc-4f20-a322-2b7fd486de05",
+  "status": "SUCCEEDED",
+  "currency": "PLN",
+  "amount": "100.00",
+  "completed_at": "2026-12-07T10:00:00Z"
+}
+```
+
+Klient ustala operation_id przed wysłaniem i zachowuje go przy retry.
+Ten sam użytkownik, identyfikator i równoważna kwota (np. 100 i 100.00)
+zwracają zapisany status i odpowiedź, bez dodatkowego zaksięgowania środków.
+Inna kwota pod tym samym identyfikatorem powoduje 409 OPERATION_CONFLICT.
+Identyfikatory są niezależne pomiędzy użytkownikami.
+
+Przekroczenie maksymalnego salda 999999999999999999.99 PLN daje
+409 BALANCE_LIMIT_EXCEEDED. Odmowa jest zapisywana jako REJECTED,
+bez zmiany salda i bez transakcji historii. Jej retry zwraca tę samą odmowę,
+nawet jeśli saldo zmieniło się później.
+
+Pierwsze zasilenie tworzy saldo PLN. Kolejne zwiększają istniejące saldo.
+Blokada wiersza użytkownika jest pobierana przed sprawdzeniem operation_id
+i utrzymywana do końca transakcji. Zasilenia jednego użytkownika są
+wykonywane kolejno, co chroni również tworzenie pierwszego salda.
+Zmiana salda, zapis historii i zapis wyniku są zatwierdzane razem.
+
+Po utracie odpowiedzi klient ponawia żądanie z tym samym ID i parametrami.
+Nie powinien tworzyć nowego ID tylko z powodu timeoutu.
+Odpowiedź dotyczy konkretnego zasilenia, a aktualne salda pobiera się
+osobno przez GET /api/v1/wallet.
+
 ## 12. Aktualne ograniczenia
 
 - Brak odświeżania i indywidualnego unieważniania tokenów.
   Token dostępu wygasa zgodnie z konfiguracją.
-- Kontrola dostępu obejmuje własny profil i odczyt własnego portfela.
-- Brak zasileń, wymiany i historii operacji finansowych.
+- Kontrola dostępu obejmuje własny profil, odczyt portfela i zasilenie własnego konta.
+- Brak wymiany walut i API odczytu historii. Zasilenia zapisują historię w bazie.
 - Brak integracji z NBP.
-- Mechanizmy odporności operacji finansowych są na etapie projektu.
+- Ochrona przed duplikacją jest zaimplementowana dla zasileń.
+  Osobny endpoint sprawdzania wyniku operacji i obsługa wymiany pozostają do realizacji.
 - Modele i diagramy systemu docelowego wykraczają poza gotowy kod.
 - Zgodność pola login i reguł walidacji z klientem mobilnym
   wymaga uzgodnienia z osobą odpowiedzialną za frontend.

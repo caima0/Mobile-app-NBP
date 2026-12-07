@@ -4,6 +4,14 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from app.core.exceptions import LoginAlreadyExistsError
+from app.repositories.operations import (
+    OperationRepository,
+    SqlAlchemyOperationRepository,
+)
+from app.repositories.transactions import (
+    SqlAlchemyTransactionRepository,
+    TransactionRepository,
+)
 from app.repositories.users import (
     SqlAlchemyUserRepository,
     UserRepository,
@@ -23,6 +31,14 @@ class UnitOfWork(Protocol):
     def wallets(self) -> WalletRepository:
         ...
 
+    @property
+    def operations(self) -> OperationRepository:
+        ...
+
+    @property
+    def transactions(self) -> TransactionRepository:
+        ...
+
     def flush(self) -> None:
         ...
 
@@ -38,6 +54,8 @@ class SqlAlchemyUnitOfWork:
         self._session = session
         self._users = SqlAlchemyUserRepository(session)
         self._wallets = SqlAlchemyWalletRepository(session)
+        self._operations = SqlAlchemyOperationRepository(session)
+        self._transactions = SqlAlchemyTransactionRepository(session)
 
     @property
     def users(self) -> UserRepository:
@@ -46,6 +64,14 @@ class SqlAlchemyUnitOfWork:
     @property
     def wallets(self) -> WalletRepository:
         return self._wallets
+
+    @property
+    def operations(self) -> OperationRepository:
+        return self._operations
+
+    @property
+    def transactions(self) -> TransactionRepository:
+        return self._transactions
 
     def flush(self) -> None:
         try:
