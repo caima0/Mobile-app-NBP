@@ -8,3 +8,7 @@ class InvalidAccessTokenError(Exception):
 
 class InvalidCredentialsError(Exception):
     """The login or password is incorrect."""
+
+
+class OperationConflictError(Exception):
+    """The operation ID was already used with different parameters."""
