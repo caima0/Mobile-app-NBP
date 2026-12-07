@@ -10,6 +10,7 @@ from app.schemas.auth import UserResponse
 from app.security.passwords import PasswordHasher
 from app.security.tokens import TokenProvider
 from app.services.auth import AuthService
+from app.services.deposit import DepositService
 from app.services.wallet import WalletService
 
 
@@ -42,6 +43,12 @@ def get_wallet_service(
     unit_of_work: Annotated[UnitOfWork, Depends(get_unit_of_work)],
 ) -> WalletService:
     return WalletService(unit_of_work)
+
+
+def get_deposit_service(
+    unit_of_work: Annotated[UnitOfWork, Depends(get_unit_of_work)],
+) -> DepositService:
+    return DepositService(unit_of_work)
 
 
 def get_current_user(
