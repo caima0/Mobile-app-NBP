@@ -14,9 +14,11 @@ from app.core.exceptions import ExternalDataUnavailableError, OperationConflictE
 from app.db.unit_of_work import SqlAlchemyUnitOfWork
 from app.models import Operation, Transaction, User, WalletBalance
 from app.schemas.exchange import ExchangeRequest
+from app.schemas.deposit import DepositRequest
 from app.schemas.rates import RatesResponse
 from app.services.exchange import ExchangeService, MAX_RATE_AGE_DAYS
 from app.services.exchange_calculator import ExchangeCalculator, MAX_EXCHANGE_AMOUNT
+from app.services.deposit import DepositService
 from app.services.rates import RateService, WARSAW
 
 
@@ -163,6 +165,31 @@ def test_target_balance_overflow_is_rejected(db_session, exchange_setup):
     assert db_session.get(WalletBalance, (uid, "PLN")).amount == Decimal("100.00")
     assert db_session.get(WalletBalance, (uid, "EUR")).amount == MAX_EXCHANGE_AMOUNT
     assert count(db_session, Transaction, uid) == 0
+
+
+def test_deposit_id_cannot_be_reused_for_exchange(db_session, exchange_setup):
+    uid, service, rates, uow = exchange_setup
+    oid = uuid4()
+    DepositService(uow).deposit(uid, DepositRequest(operation_id=oid, amount="1.00"))
+    with pytest.raises(OperationConflictError):
+        service.exchange(uid, request(operation_id=oid))
+    rates.get_current.assert_not_called()
+    assert db_session.get(WalletBalance, (uid, "PLN")).amount == Decimal("101.00")
+    assert count(db_session, Transaction, uid) == 1
+
+
+def test_saved_insufficient_funds_result_survives_later_deposit(db_session, exchange_setup):
+    uid, service, rates, uow = exchange_setup
+    value = request(amount="120.00")
+    rejected = service.exchange(uid, value)
+    assert rejected.body["detail"]["code"] == "INSUFFICIENT_FUNDS"
+    DepositService(uow).deposit(uid, DepositRequest(operation_id=uuid4(), amount="50.00"))
+    rates.get_current.side_effect = ExternalDataUnavailableError
+    assert service.exchange(uid, value) == rejected
+    rates.get_current.assert_called_once_with()
+    assert db_session.get(WalletBalance, (uid, "PLN")).amount == Decimal("150.00")
+    assert db_session.get(WalletBalance, (uid, "EUR")).amount == Decimal("25.00")
+    assert count(db_session, Transaction, uid) == 1
 
 
 @pytest.mark.parametrize("duplicate", [True, False])

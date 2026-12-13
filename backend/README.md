@@ -38,10 +38,11 @@ Obecnie zaimplementowano konfigurację aplikacji, połączenie PostgreSQL,
 migracje tabel użytkowników, sald, operacji i historii, rejestrację z hashowaniem Argon2id,
 logowanie z tokenem JWT, chroniony odczyt własnego profilu i portfela,
 symulowane zasilenie PLN z zapisem operacji i historii,
-uwierzytelniony odczyt aktualnych i historycznych tabel C z NBP
-oraz testy integracyjne, w tym powtórzeń i konkurencyjnych zasileń.
+uwierzytelniony odczyt aktualnych i historycznych tabel C z NBP,
+atomowe kupno i sprzedaż walut względem PLN
+oraz testy integracyjne, w tym powtórzeń i konkurencyjnych operacji.
 
-Wymiana walut i API odczytu historii pozostają do implementacji.
+API odczytu historii i osobne sprawdzanie wyniku operacji pozostają do implementacji.
 
 ## 4. Szkic architektury
 
@@ -236,9 +237,9 @@ Testy wymagają działającego PostgreSQL i zastosowanych migracji.
 Korzystają z bazy wskazanej przez lokalną konfigurację.
 Standardowe testy API izolują zmiany przez SAVEPOINT
 i wycofują je zewnętrzną transakcją.
-Testy konkurencyjnych zasileń używają osobnych połączeń
+Testy konkurencyjnych zasileń i wymian używają osobnych połączeń
 i zatwierdzonego użytkownika testowego o losowym UUID.
-Ich fixture usuwa jego historię, operacje, salda i konto po teście.
+Po teście usuwane są jego historia, operacje, salda i konto.
 
 Zestaw testów jest przeznaczony do uruchamiania sekwencyjnego.
 Obejmuje rejestrację, normalizację loginu, zajęty login,
@@ -250,6 +251,11 @@ kolejność walut oraz brak dostępu do sald innego użytkownika.
 Testy zasileń sprawdzają walidację, autoryzację, powtórzenia,
 konflikt parametrów, limit salda, atomowy rollback oraz równoczesne
 duplikaty i niezależne żądania.
+Testy wymiany obejmują bid/ask, ROUND_HALF_UP, graniczne kwoty,
+obie zmiany sald, zapis kursu i historii, odmowy biznesowe, rollback,
+powtórzenie przy niedostępnym NBP oraz równoczesne żądania.
+Przy saldzie 100 PLN dwa różne zlecenia wydania po 80 PLN
+powodują jeden sukces, jedną odmowę i końcowe saldo 20 PLN.
 
 Testy klienta NBP i kontraktu API kursów nie wymagają internetu:
 HTTPX MockTransport oraz podmieniony RateProvider zapewniają kontrolowane
@@ -479,9 +485,8 @@ Przykład struktury odpowiedzi 200 (wartości ilustracyjne):
 ```
 
 bid oznacza kurs kupna NBP, a ask kurs sprzedaży NBP, wyrażone w PLN
-za jednostkę waluty. Są to dane źródłowe, a nie potwierdzenie wykonania
-operacji wymiany. Reguły zastosowania tych kursów w wymianie zostaną
-wdrożone osobno.
+za jednostkę waluty. Odczyt kursów nie potwierdza wykonania wymiany.
+Zasady ich zastosowania opisano poniżej dla POST /api/v1/wallet/exchanges.
 
 ### GET /api/v1/rates/history/{publication_date}
 
@@ -523,17 +528,118 @@ i zgodność daty dla zapytania historycznego.
 Liczby JSON są parsowane bezpośrednio do Decimal i zwracane jako tekst.
 Odczyt kursów nie zmienia sald, historii ani zapisanych wyników operacji.
 
+### POST /api/v1/wallet/exchanges
+
+Wymaga Authorization: Bearer <JWT>. Właściciel środków wynika z tokenu.
+Obsługiwane są pary PLN–waluta z aktualnej tabeli C i odwrotnie.
+Bezpośrednia wymiana dwóch walut obcych oraz wymiana waluty na nią samą
+są odrzucane.
+
+Żądanie kupna EUR za 100 PLN:
+
+```json
+{
+  "operation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "source_currency": "PLN",
+  "target_currency": "EUR",
+  "source_amount": "100.00"
+}
+```
+
+source_amount zawsze oznacza kwotę waluty źródłowej do wydania.
+Kwota musi być dodatnia i skończona, mieścić się w NUMERIC(20,2)
+oraz mieć najwyżej dwa istotne miejsca po przecinku.
+Kody walut są normalizowane do wielkich liter po usunięciu skrajnych spacji.
+Klient nie ustala kursu, wyniku ani właściciela; dodatkowe pola są odrzucane.
+
+Reguły obliczeń z perspektywy użytkownika:
+
+| Operacja | Kurs | Kwota docelowa |
+|---|---|---|
+| BUY: PLN → waluta | ask | source_amount / ask |
+| SELL: waluta → PLN | bid | source_amount * bid |
+
+Obliczenia korzystają z Decimal i lokalnej precyzji 60 cyfr.
+Kwota docelowa jest zaokrąglana raz do 0,01 metodą ROUND_HALF_UP.
+Stosowany kurs nie jest zaokrąglany do dwóch miejsc.
+Nie dolicza się dodatkowej prowizji.
+
+Przykład odpowiedzi 201 przy ask = 4,00 (wartości ilustracyjne):
+
+```json
+{
+  "operation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "transaction_id": "27f15e8e-0bcc-4f20-a322-2b7fd486de05",
+  "status": "SUCCEEDED",
+  "type": "BUY",
+  "source_currency": "PLN",
+  "target_currency": "EUR",
+  "source_amount": "100.00",
+  "target_amount": "25.00",
+  "applied_rate": "4.00",
+  "rate_date": "2026-12-11",
+  "completed_at": "2026-12-13T10:00:00Z"
+}
+```
+
+Dla nowej wymiany backend pobiera ostatnią tabelę C NBP.
+Data publikacji nie może być przyszła ani starsza niż 7 dni kalendarzowych
+w Europe/Warsaw. Granica 7 dni jest dopuszczona, 8 dni jest odrzucane.
+Kurs historyczny przekazany przez klienta nie może służyć do wykonania wymiany.
+
+Pobranie kursów odbywa się po zamknięciu wstępnej transakcji odczytu,
+przed blokadą użytkownika. Następnie backend blokuje jego wiersz,
+ponownie sprawdza operation_id, weryfikuje środki i limit docelowego salda.
+Wszystkie operacje finansowe korzystają z tej samej blokady użytkownika.
+Brakujące saldo docelowe jest tworzone wyłącznie przy sukcesie.
+
+Zmniejszenie salda źródłowego, zwiększenie docelowego, zapis transakcji
+z niezmiennym kursem i datą oraz zapis odpowiedzi operacji mają jeden commit.
+Błąd przed zatwierdzeniem wycofuje wszystkie te zmiany.
+
+Powtórzenie operation_id z tym samym właścicielem i równoważnymi parametrami
+zwraca zapisany HTTP status i odpowiedź, bez nowej wymiany i pobierania kursu.
+Zmiana kwoty, kierunku lub waluty pod tym samym ID powoduje konflikt.
+Przestrzeń identyfikatorów jest wspólna dla zasileń i wymian użytkownika:
+nie można wykorzystać ID zasilenia do nowej wymiany.
+
+| HTTP | Kod | Efekt |
+|---|---|---|
+| 401 | INVALID_ACCESS_TOKEN | Brak dostępu; brak wymiany |
+| 409 | OPERATION_CONFLICT | ID wykorzystany z innymi parametrami; bez dodatkowej zmiany |
+| 409 | INSUFFICIENT_FUNDS | Zapis odmowy; bez zmiany sald i historii |
+| 409 | EXCHANGE_AMOUNT_TOO_SMALL | Wynik po zaokrągleniu jest zerowy; zapis odmowy |
+| 409 | EXCHANGE_AMOUNT_LIMIT_EXCEEDED | Przeliczona kwota przekracza zakres; zapis odmowy |
+| 409 | BALANCE_LIMIT_EXCEEDED | Saldo docelowe przekroczyłoby limit; zapis odmowy |
+| 422 | UNSUPPORTED_CURRENCY | Waluta nie występuje w bieżącej tabeli C; zapis odmowy |
+| 422 | VALIDATION_ERROR | Niepoprawny format żądania; brak zapisu operacji |
+| 404 | RATE_NOT_FOUND | Brak publikacji NBP; bez nowej wymiany |
+| 503 | NBP_UNAVAILABLE | Awaria, niepoprawne lub zbyt stare dane; bez nowej wymiany |
+
+Odmowy biznesowe są trwałymi wynikami REJECTED. Ich powtórzenie nie zmienia
+wyniku nawet po późniejszym zasileniu konta; nowa intencja wymaga nowego ID.
+Techniczny błąd NBP nie jest zapisywany jako końcowa odmowa finansowa.
+Jeśli równoległe żądanie zdążyło zakończyć tę samą operację podczas awarii
+NBP, backend może odtworzyć już zapisany wynik zamiast zwracać błąd źródła.
+
+Timeout lub utrata odpowiedzi nie oznacza anulowania.
+Retry zachowuje ID i parametry, a aktualne salda pobiera się przez GET /api/v1/wallet.
+Niejednoznaczny błąd podczas commit nie jest dowodem rollback:
+wynik trzeba ustalić przez bezpieczne ponowienie z tym samym ID.
+
 ## 12. Aktualne ograniczenia
 
 - Brak odświeżania i indywidualnego unieważniania tokenów.
   Token dostępu wygasa zgodnie z konfiguracją.
-- Kontrola dostępu obejmuje własny profil, odczyt portfela i zasilenie własnego konta.
-- Brak wymiany walut i API odczytu historii. Zasilenia zapisują historię w bazie.
+- Kontrola dostępu obejmuje własny profil, kursy, odczyt portfela, zasilenie i wymianę własnych środków.
+- Brak API odczytu historii; zasilenia i wymiany zapisują historię w bazie.
 - Brak cache backendu kursów, automatycznego retry i bezwzględnego
   limitu czasu całego zapytania NBP. Datę publikacji należy uwzględniać
   przy prezentacji aktualności danych.
-- Ochrona przed duplikacją jest zaimplementowana dla zasileń.
-  Osobny endpoint sprawdzania wyniku operacji i obsługa wymiany pozostają do realizacji.
+- Ochrona przed duplikacją obejmuje zasilenia i wymiany.
+  Osobny endpoint sprawdzania wyniku operacji pozostaje do realizacji.
+- Brak wcześniejszej rezerwacji kursu: nowa wymiana korzysta z kursu ustalonego
+  przez serwer podczas obsługi żądania. Obsługiwane są wyłącznie pary z PLN.
 - Modele i diagramy systemu docelowego wykraczają poza gotowy kod.
 - Zgodność pola login i reguł walidacji z klientem mobilnym
   wymaga uzgodnienia z osobą odpowiedzialną za frontend.
