@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 from app.api.dependencies import (
     get_current_user,
     get_deposit_service,
+    get_exchange_service,
     get_wallet_service,
 )
 from app.core.exceptions import (
@@ -14,8 +15,10 @@ from app.core.exceptions import (
 )
 from app.schemas.auth import UserResponse
 from app.schemas.deposit import DepositRequest, DepositResponse
+from app.schemas.exchange import ExchangeRequest, ExchangeResponse
 from app.schemas.wallet import WalletResponse
 from app.services.deposit import DepositService
+from app.services.exchange import ExchangeService
 from app.services.wallet import WalletService
 
 
@@ -68,3 +71,43 @@ def deposit(
         status_code=result.http_status,
         content=result.body,
     )
+
+
+@router.post(
+    "/exchanges",
+    response_model=ExchangeResponse,
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        401: {"description": "Authentication required"},
+        404: {"description": "No NBP rates available"},
+        409: {"description": "Operation conflict, insufficient funds or amount limit"},
+        422: {"description": "Invalid request or unsupported currency"},
+        503: {"description": "NBP rates unavailable, invalid or too old"},
+    },
+)
+def exchange(
+    request: ExchangeRequest,
+    user: Annotated[UserResponse, Depends(get_current_user)],
+    service: Annotated[ExchangeService, Depends(get_exchange_service)],
+) -> JSONResponse:
+    try:
+        result = service.exchange(user.id, request)
+    except OperationConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "OPERATION_CONFLICT",
+                "message": "Operation ID was used with different parameters.",
+            },
+        ) from None
+    except InvalidAccessTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={
+                "code": "INVALID_ACCESS_TOKEN",
+                "message": "A valid access token is required.",
+            },
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+
+    return JSONResponse(status_code=result.http_status, content=result.body)

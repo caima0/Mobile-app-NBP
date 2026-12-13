@@ -12,6 +12,8 @@ from app.security.passwords import PasswordHasher
 from app.security.tokens import TokenProvider
 from app.services.auth import AuthService
 from app.services.deposit import DepositService
+from app.services.exchange import ExchangeService
+from app.services.exchange_calculator import ExchangeCalculator
 from app.services.rates import RateService
 from app.services.wallet import WalletService
 
@@ -61,6 +63,13 @@ def get_deposit_service(
     unit_of_work: Annotated[UnitOfWork, Depends(get_unit_of_work)],
 ) -> DepositService:
     return DepositService(unit_of_work)
+
+
+def get_exchange_service(
+    unit_of_work: Annotated[UnitOfWork, Depends(get_unit_of_work)],
+    rates: Annotated[RateService, Depends(get_rate_service)],
+) -> ExchangeService:
+    return ExchangeService(unit_of_work, rates, ExchangeCalculator())
 
 
 def get_current_user(
