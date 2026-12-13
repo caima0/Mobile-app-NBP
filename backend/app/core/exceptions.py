@@ -20,3 +20,7 @@ class RateNotFoundError(Exception):
 
 class ExternalDataUnavailableError(Exception):
     """The external source is unavailable or returned invalid data."""
+
+
+class InvalidRateDateError(Exception):
+    """The requested publication date is outside the supported range."""
