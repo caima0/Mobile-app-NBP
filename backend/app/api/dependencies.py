@@ -6,15 +6,27 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.core.exceptions import InvalidAccessTokenError
 from app.db.unit_of_work import SqlAlchemyUnitOfWork, UnitOfWork
+from app.integrations.nbp import RateProvider
 from app.schemas.auth import UserResponse
 from app.security.passwords import PasswordHasher
 from app.security.tokens import TokenProvider
 from app.services.auth import AuthService
 from app.services.deposit import DepositService
+from app.services.rates import RateService
 from app.services.wallet import WalletService
 
 
 bearer_scheme = HTTPBearer(auto_error=False, bearerFormat="JWT")
+
+
+def get_rate_provider(request: Request) -> RateProvider:
+    return request.app.state.rate_provider
+
+
+def get_rate_service(
+    provider: Annotated[RateProvider, Depends(get_rate_provider)],
+) -> RateService:
+    return RateService(provider)
 
 
 def get_unit_of_work(request: Request) -> Iterator[UnitOfWork]:

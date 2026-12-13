@@ -37,10 +37,11 @@ Architektura opisuje system docelowy.
 Obecnie zaimplementowano konfigurację aplikacji, połączenie PostgreSQL,
 migracje tabel użytkowników, sald, operacji i historii, rejestrację z hashowaniem Argon2id,
 logowanie z tokenem JWT, chroniony odczyt własnego profilu i portfela,
-symulowane zasilenie PLN z zapisem operacji i historii
+symulowane zasilenie PLN z zapisem operacji i historii,
+uwierzytelniony odczyt aktualnych i historycznych tabel C z NBP
 oraz testy integracyjne, w tym powtórzeń i konkurencyjnych zasileń.
 
-Integracja NBP, wymiana walut i API odczytu historii pozostają do implementacji.
+Wymiana walut i API odczytu historii pozostają do implementacji.
 
 ## 4. Szkic architektury
 
@@ -250,6 +251,16 @@ Testy zasileń sprawdzają walidację, autoryzację, powtórzenia,
 konflikt parametrów, limit salda, atomowy rollback oraz równoczesne
 duplikaty i niezależne żądania.
 
+Testy klienta NBP i kontraktu API kursów nie wymagają internetu:
+HTTPX MockTransport oraz podmieniony RateProvider zapewniają kontrolowane
+odpowiedzi, awarie i timeouty. Sprawdzane są dane Decimal, daty, spread,
+duplikaty walut, autoryzacja oraz odróżnienie braku publikacji od awarii.
+Można je uruchomić osobno bez PostgreSQL:
+
+```bash
+python -m pytest -q tests/test_nbp.py tests/test_rates.py
+```
+
 ### Zatrzymanie
 
 Serwer API: Ctrl+C.
@@ -447,13 +458,80 @@ Nie powinien tworzyć nowego ID tylko z powodu timeoutu.
 Odpowiedź dotyczy konkretnego zasilenia, a aktualne salda pobiera się
 osobno przez GET /api/v1/wallet.
 
+### GET /api/v1/rates/current
+
+Zwraca ostatnią opublikowaną tabelę C NBP. Wymaga nagłówka
+Authorization: Bearer <JWT>. Ostatnia publikacja może pochodzić
+z wcześniejszego dnia; endpoint nie oznacza wyłącznie kursów dzisiejszych.
+
+Przykład struktury odpowiedzi 200 (wartości ilustracyjne):
+
+```json
+{
+  "source": "NBP",
+  "table": "C",
+  "table_number": "001/C/NBP/2026",
+  "effective_date": "2026-01-02",
+  "rates": [
+    {"currency": "EUR", "bid": "4.1234", "ask": "4.2345"}
+  ]
+}
+```
+
+bid oznacza kurs kupna NBP, a ask kurs sprzedaży NBP, wyrażone w PLN
+za jednostkę waluty. Są to dane źródłowe, a nie potwierdzenie wykonania
+operacji wymiany. Reguły zastosowania tych kursów w wymianie zostaną
+wdrożone osobno.
+
+### GET /api/v1/rates/history/{publication_date}
+
+Zwraca tabelę C opublikowaną dokładnie w podanym dniu.
+Przykład: GET /api/v1/rates/history/2026-01-02.
+Format odpowiedzi i wymaganie autoryzacji są takie jak dla kursów aktualnych.
+
+Data ma format YYYY-MM-DD. Obsługiwany zakres to 2002-01-02
+do bieżącej daty w Europe/Warsaw. Poza zakresem zwracane jest
+422 INVALID_RATE_DATE bez odpytywania NBP.
+Niepoprawny format daty daje 422 VALIDATION_ERROR.
+Brak publikacji w konkretnym dniu, np. wolnym od pracy,
+nie powoduje zastąpienia jej tabelą z poprzedniego dnia.
+
+### Błędy i granica integracji NBP
+
+| HTTP | Kod | Znaczenie |
+|---|---|---|
+| 401 | INVALID_ACCESS_TOKEN | Brak poprawnego tokenu lub użytkownika |
+| 404 | RATE_NOT_FOUND | NBP nie udostępnia żądanej publikacji |
+| 422 | INVALID_RATE_DATE | Data poza obsługiwanym zakresem |
+| 422 | VALIDATION_ERROR | Niepoprawny format parametru |
+| 503 | NBP_UNAVAILABLE | Błąd sieci, timeout, błąd HTTP źródła lub niepoprawne dane |
+
+Backend korzysta z https://api.nbp.pl/api/exchangerates/tables/c/
+oraz wariantu z datą. Nie przekazuje tokenu użytkownika do NBP.
+Dokumentacja źródła: [NBP Web API](https://api.nbp.pl/).
+
+Klient HTTPX jest współdzielony w obrębie procesu aplikacji i zamykany
+przy jej zatrzymaniu. Przekierowania nie są automatycznie śledzone.
+Limit HTTPX wynosi 5 sekund dla poszczególnych faz oczekiwania
+(połączenie, odczyt, zapis, pula), a nie bezwzględnie dla całego żądania.
+Na tym etapie nie ma automatycznego retry ani cache backendu;
+awaria nie jest zastępowana danymi demonstracyjnymi.
+
+Odpowiedź NBP jest walidowana: tabela C, niepusta lista,
+unikalne kody walut, dodatnie skończone kursy, bid <= ask
+i zgodność daty dla zapytania historycznego.
+Liczby JSON są parsowane bezpośrednio do Decimal i zwracane jako tekst.
+Odczyt kursów nie zmienia sald, historii ani zapisanych wyników operacji.
+
 ## 12. Aktualne ograniczenia
 
 - Brak odświeżania i indywidualnego unieważniania tokenów.
   Token dostępu wygasa zgodnie z konfiguracją.
 - Kontrola dostępu obejmuje własny profil, odczyt portfela i zasilenie własnego konta.
 - Brak wymiany walut i API odczytu historii. Zasilenia zapisują historię w bazie.
-- Brak integracji z NBP.
+- Brak cache backendu kursów, automatycznego retry i bezwzględnego
+  limitu czasu całego zapytania NBP. Datę publikacji należy uwzględniać
+  przy prezentacji aktualności danych.
 - Ochrona przed duplikacją jest zaimplementowana dla zasileń.
   Osobny endpoint sprawdzania wyniku operacji i obsługa wymiany pozostają do realizacji.
 - Modele i diagramy systemu docelowego wykraczają poza gotowy kod.

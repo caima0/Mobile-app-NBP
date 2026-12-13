@@ -12,3 +12,15 @@ class InvalidCredentialsError(Exception):
 
 class OperationConflictError(Exception):
     """The operation ID was already used with different parameters."""
+
+
+class RateNotFoundError(Exception):
+    """No rates were published for the requested date."""
+
+
+class ExternalDataUnavailableError(Exception):
+    """The external source is unavailable or returned invalid data."""
+
+
+class InvalidRateDateError(Exception):
+    """The requested publication date is outside the supported range."""
