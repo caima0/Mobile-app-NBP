@@ -24,3 +24,11 @@ class ExternalDataUnavailableError(Exception):
 
 class InvalidRateDateError(Exception):
     """The requested publication date is outside the supported range."""
+
+
+class ExchangeAmountTooSmallError(Exception):
+    """The converted amount rounds to zero."""
+
+
+class ExchangeAmountLimitError(Exception):
+    """The converted amount exceeds the supported monetary range."""
