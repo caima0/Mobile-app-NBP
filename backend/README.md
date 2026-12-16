@@ -39,10 +39,10 @@ migracje tabel użytkowników, sald, operacji i historii, rejestrację z hashowa
 logowanie z tokenem JWT, chroniony odczyt własnego profilu i portfela,
 symulowane zasilenie PLN z zapisem operacji i historii,
 uwierzytelniony odczyt aktualnych i historycznych tabel C z NBP,
-atomowe kupno i sprzedaż walut względem PLN
+atomowe kupno i sprzedaż walut względem PLN, paginowaną historię własnych transakcji
 oraz testy integracyjne, w tym powtórzeń i konkurencyjnych operacji.
 
-API odczytu historii i osobne sprawdzanie wyniku operacji pozostają do implementacji.
+Osobne sprawdzanie wyniku operacji pozostaje do implementacji.
 
 ## 4. Szkic architektury
 
@@ -256,6 +256,9 @@ obie zmiany sald, zapis kursu i historii, odmowy biznesowe, rollback,
 powtórzenie przy niedostępnym NBP oraz równoczesne żądania.
 Przy saldzie 100 PLN dwa różne zlecenia wydania po 80 PLN
 powodują jeden sukces, jedną odmowę i końcowe saldo 20 PLN.
+Testy historii sprawdzają rozdzielenie właścicieli, typy operacji,
+niezmienność zapisanego kursu, brak wywołań NBP, puste strony,
+granice paginacji i stabilną kolejność przy identycznym czasie wykonania.
 
 Testy klienta NBP i kontraktu API kursów nie wymagają internetu:
 HTTPX MockTransport oraz podmieniony RateProvider zapewniają kontrolowane
@@ -627,12 +630,75 @@ Retry zachowuje ID i parametry, a aktualne salda pobiera się przez GET /api/v1/
 Niejednoznaczny błąd podczas commit nie jest dowodem rollback:
 wynik trzeba ustalić przez bezpieczne ponowienie z tym samym ID.
 
+### GET /api/v1/wallet/history
+
+Zwraca historię wykonanych zasileń, zakupów i sprzedaży zalogowanego
+użytkownika. Wymaga Authorization: Bearer <JWT>.
+Odmowy REJECTED nie są transakcjami i nie trafiają do tej listy;
+ich wyniki pozostają w tabeli operations.
+
+Parametry:
+
+| Parametr | Domyślnie | Zakres |
+|---|---|---|
+| limit | 20 | 1–100 |
+| offset | 0 | 0–2147483647 |
+
+Przykład: GET /api/v1/wallet/history?limit=20&offset=0.
+Właściciel pochodzi wyłącznie z tokenu. Dodatkowe parametry,
+w tym user_id, są odrzucane z 422 VALIDATION_ERROR.
+Brak poprawnego tokenu powoduje 401 INVALID_ACCESS_TOKEN.
+
+Przykład struktury odpowiedzi 200:
+
+```json
+{
+  "items": [
+    {
+      "transaction_id": "27f15e8e-0bcc-4f20-a322-2b7fd486de05",
+      "operation_id": "550e8400-e29b-41d4-a716-446655440000",
+      "type": "BUY",
+      "status": "SUCCEEDED",
+      "source_currency": "PLN",
+      "target_currency": "EUR",
+      "source_amount": "100.00",
+      "target_amount": "25.00",
+      "applied_rate": "4.0000000000",
+      "rate_date": "2026-12-11",
+      "executed_at": "2026-12-13T10:00:00Z"
+    }
+  ],
+  "limit": 20,
+  "offset": 0,
+  "has_more": false,
+  "next_offset": null
+}
+```
+
+Kwoty i kurs są zwracane jako tekstowe wartości Decimal.
+Dla DEPOSIT pola source_currency, source_amount, applied_rate i rate_date
+są null, target_currency ma wartość PLN.
+BUY i SELL zawierają oryginalnie zapisany kurs oraz datę jego publikacji.
+Historia nie przelicza dawnych operacji po bieżących kursach i nie odpytuje NBP.
+
+Sortowanie: executed_at malejąco, następnie transaction_id malejąco.
+Drugie kryterium zapewnia jednoznaczną kolejność identycznych znaczników czasu.
+Serwer odczytuje najwyżej limit + 1 rekordów, aby ustalić has_more.
+next_offset wskazuje kolejną stronę lub jest null na końcu.
+Pusta historia i offset poza końcem zwracają items: [], has_more: false
+oraz next_offset: null. Odczyt nie zmienia danych finansowych.
+
+Paginacja offsetowa nie zamraża historii pomiędzy osobnymi żądaniami.
+Jeżeli między stronami pojawi się nowa transakcja, pozycje mogą się przesunąć;
+aby odświeżyć widok, należy pobrać ponownie stronę z offset=0.
+
 ## 12. Aktualne ograniczenia
 
 - Brak odświeżania i indywidualnego unieważniania tokenów.
   Token dostępu wygasa zgodnie z konfiguracją.
 - Kontrola dostępu obejmuje własny profil, kursy, odczyt portfela, zasilenie i wymianę własnych środków.
-- Brak API odczytu historii; zasilenia i wymiany zapisują historię w bazie.
+- Historia udostępnia wykonane transakcje; osobny odczyt wyników odmów
+  i innych operacji po identyfikatorze pozostaje do implementacji.
 - Brak cache backendu kursów, automatycznego retry i bezwzględnego
   limitu czasu całego zapytania NBP. Datę publikacji należy uwzględniać
   przy prezentacji aktualności danych.
