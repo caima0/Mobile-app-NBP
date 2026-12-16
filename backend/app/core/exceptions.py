@@ -14,6 +14,10 @@ class OperationConflictError(Exception):
     """The operation ID was already used with different parameters."""
 
 
+class OperationResultNotFoundError(Exception):
+    """No committed result is visible for this owner and operation ID."""
+
+
 class RateNotFoundError(Exception):
     """No rates were published for the requested date."""
 
