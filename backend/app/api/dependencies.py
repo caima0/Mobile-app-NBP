@@ -15,6 +15,7 @@ from app.services.deposit import DepositService
 from app.services.exchange import ExchangeService
 from app.services.exchange_calculator import ExchangeCalculator
 from app.services.history import HistoryService
+from app.services.operations import OperationService
 from app.services.rates import RateService
 from app.services.wallet import WalletService
 
@@ -64,6 +65,12 @@ def get_history_service(
     unit_of_work: Annotated[UnitOfWork, Depends(get_unit_of_work)],
 ) -> HistoryService:
     return HistoryService(unit_of_work)
+
+
+def get_operation_service(
+    unit_of_work: Annotated[UnitOfWork, Depends(get_unit_of_work)],
+) -> OperationService:
+    return OperationService(unit_of_work)
 
 
 def get_deposit_service(
