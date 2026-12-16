@@ -39,10 +39,12 @@ migracje tabel użytkowników, sald, operacji i historii, rejestrację z hashowa
 logowanie z tokenem JWT, chroniony odczyt własnego profilu i portfela,
 symulowane zasilenie PLN z zapisem operacji i historii,
 uwierzytelniony odczyt aktualnych i historycznych tabel C z NBP,
-atomowe kupno i sprzedaż walut względem PLN, paginowaną historię własnych transakcji
+atomowe kupno i sprzedaż walut względem PLN, paginowaną historię własnych transakcji,
+odczyt zatwierdzonego wyniku własnej operacji po identyfikatorze
 oraz testy integracyjne, w tym powtórzeń i konkurencyjnych operacji.
 
-Osobne sprawdzanie wyniku operacji pozostaje do implementacji.
+Końcowa weryfikacja scenariuszy awarii i aktualizacja dokumentacji projektowej
+pozostają do wykonania.
 
 ## 4. Szkic architektury
 
@@ -259,6 +261,13 @@ powodują jeden sukces, jedną odmowę i końcowe saldo 20 PLN.
 Testy historii sprawdzają rozdzielenie właścicieli, typy operacji,
 niezmienność zapisanego kursu, brak wywołań NBP, puste strony,
 granice paginacji i stabilną kolejność przy identycznym czasie wykonania.
+Testy wyników operacji obejmują zasilenie, zakup, sprzedaż i odmowę,
+odtworzenie pierwotnej odpowiedzi po późniejszej zmianie salda,
+izolację właścicieli, identyczną odpowiedź dla obcego i nieznanego ID,
+autoryzację, brak skutków finansowych odczytu oraz Cache-Control: no-store.
+Osobny test na niezależnych połączeniach sprawdza widoczność wyniku
+dopiero po commit. Używa zatwierdzonego konta testowego o losowym UUID
+i usuwa je wraz z operacją po zakończeniu.
 
 Testy klienta NBP i kontraktu API kursów nie wymagają internetu:
 HTTPX MockTransport oraz podmieniony RateProvider zapewniają kontrolowane
@@ -692,18 +701,81 @@ Paginacja offsetowa nie zamraża historii pomiędzy osobnymi żądaniami.
 Jeżeli między stronami pojawi się nowa transakcja, pozycje mogą się przesunąć;
 aby odświeżyć widok, należy pobrać ponownie stronę z offset=0.
 
+### GET /api/v1/operations/{operation_id}
+
+Pozwala odtworzyć zatwierdzony wynik własnego zasilenia lub wymiany
+po utracie odpowiedzi. Wymaga Authorization: Bearer <JWT>.
+operation_id to UUID ustalony dla pierwotnego żądania, a nie transaction_id.
+Właściciel jest ustalany wyłącznie na podstawie tokenu.
+
+Przykład odpowiedzi 200 dla zakończonego zasilenia:
+
+```json
+{
+  "operation_id": "550e8400-e29b-41d4-a716-446655440000",
+  "type": "DEPOSIT",
+  "status": "SUCCEEDED",
+  "http_status": 201,
+  "response_body": {
+    "operation_id": "550e8400-e29b-41d4-a716-446655440000",
+    "transaction_id": "27f15e8e-0bcc-4f20-a322-2b7fd486de05",
+    "status": "SUCCEEDED",
+    "currency": "PLN",
+    "amount": "100.00",
+    "completed_at": "2026-12-13T10:00:00Z"
+  },
+  "created_at": "2026-12-13T10:00:00Z",
+  "completed_at": "2026-12-13T10:00:00Z",
+  "error_code": null
+}
+```
+
+HTTP 200 oznacza powodzenie odczytu wyniku, niekoniecznie powodzenie
+operacji finansowej. Pole status przyjmuje SUCCEEDED lub REJECTED,
+a http_status i response_body przechowują status oraz treść pierwotnej odpowiedzi.
+Dla odmowy niewystarczających środków odczyt również zwraca HTTP 200,
+ale status = REJECTED, http_status = 409 i error_code = INSUFFICIENT_FUNDS.
+
+API nie ujawnia user_id ani request_fingerprint.
+Nie odpytuje NBP, nie przelicza kursów, nie ponawia operacji finansowej
+i nie zmienia sald, historii ani wyniku. Późniejsze operacje użytkownika
+nie zmieniają wcześniej zapisanego response_body.
+
+| HTTP odczytu | Kod | Znaczenie |
+|---|---|---|
+| 200 | — | Zwrócono zapisany wynik SUCCEEDED albo REJECTED |
+| 401 | INVALID_ACCESS_TOKEN | Brak poprawnej autoryzacji |
+| 404 | OPERATION_RESULT_NOT_FOUND | Brak widocznego zatwierdzonego wyniku dla użytkownika i ID |
+| 422 | VALIDATION_ERROR | Identyfikator nie ma formatu UUID |
+
+Obcy identyfikator i nieznany identyfikator zwracają taki sam 404.
+Brak wyniku nie jest dowodem anulowania ani odrzucenia operacji:
+oryginalne żądanie może nadal być przetwarzane lub czekać na commit.
+Nie jest zapisywany ani zwracany osobny stan PENDING.
+Odpowiedzi 200 i 404 mają nagłówek Cache-Control: no-store,
+aby odczyt i przejściowy brak wyniku nie były utrwalane w cache HTTP.
+
+Po odzyskaniu połączenia klient:
+
+1. Zachowuje pierwotny operation_id i parametry.
+2. Sprawdza wynik przez GET /api/v1/operations/{operation_id}.
+3. Dla 200 rozstrzyga sukces lub odmowę na podstawie status i zapisanej odpowiedzi.
+4. Dla 404 pozostawia wynik jako nieznany. Ewentualne ponowienie pierwotnego POST
+   zachowuje to samo ID i parametry; nowego ID nie tworzy się wyłącznie z powodu timeoutu.
+5. Odświeża portfel i historię z backendu; dane lokalne nie nadpisują sald serwera.
+
 ## 12. Aktualne ograniczenia
 
 - Brak odświeżania i indywidualnego unieważniania tokenów.
   Token dostępu wygasa zgodnie z konfiguracją.
 - Kontrola dostępu obejmuje własny profil, kursy, odczyt portfela, zasilenie i wymianę własnych środków.
-- Historia udostępnia wykonane transakcje; osobny odczyt wyników odmów
-  i innych operacji po identyfikatorze pozostaje do implementacji.
+- Historia udostępnia wykonane transakcje; wyniki odmów i sukcesów
+  są dostępne osobno przez GET /api/v1/operations/{operation_id}.
 - Brak cache backendu kursów, automatycznego retry i bezwzględnego
   limitu czasu całego zapytania NBP. Datę publikacji należy uwzględniać
   przy prezentacji aktualności danych.
-- Ochrona przed duplikacją obejmuje zasilenia i wymiany.
-  Osobny endpoint sprawdzania wyniku operacji pozostaje do realizacji.
+- Ochrona przed duplikacją i odczyt wyniku obejmują zasilenia i wymiany.
+  Brak widocznego wyniku nie rozstrzyga, czy żądanie jest nadal przetwarzane.
 - Brak wcześniejszej rezerwacji kursu: nowa wymiana korzysta z kursu ustalonego
   przez serwer podczas obsługi żądania. Obsługiwane są wyłącznie pary z PLN.
 - Modele i diagramy systemu docelowego wykraczają poza gotowy kod.
