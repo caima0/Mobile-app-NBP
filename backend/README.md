@@ -41,10 +41,13 @@ symulowane zasilenie PLN z zapisem operacji i historii,
 uwierzytelniony odczyt aktualnych i historycznych tabel C z NBP,
 atomowe kupno i sprzedaż walut względem PLN, paginowaną historię własnych transakcji,
 odczyt zatwierdzonego wyniku własnej operacji po identyfikatorze
-oraz testy integracyjne, w tym powtórzeń i konkurencyjnych operacji.
+oraz testy integracyjne, w tym powtórzeń, konkurencyjnych operacji,
+utraty odpowiedzi, timeoutu klienta, braku połączenia, błędu przed commit
+i odtworzenia wyniku po ponownym utworzeniu aplikacji.
 
-Końcowa weryfikacja scenariuszy awarii i aktualizacja dokumentacji projektowej
-pozostają do wykonania.
+Wyniki i granice pokrycia opisuje [macierz scenariuszy sieciowych](docs/requirements.md#7-macierz-scenariuszy-sieciowych).
+Końcowy przegląd akceptacyjny i uzgodnienie dokumentacji projektowej
+z rzeczywistą implementacją pozostają do wykonania.
 
 ## 4. Szkic architektury
 
@@ -239,7 +242,8 @@ Testy wymagają działającego PostgreSQL i zastosowanych migracji.
 Korzystają z bazy wskazanej przez lokalną konfigurację.
 Standardowe testy API izolują zmiany przez SAVEPOINT
 i wycofują je zewnętrzną transakcją.
-Testy konkurencyjnych zasileń i wymian używają osobnych połączeń
+Testy konkurencyjnych zasileń i wymian oraz testy utraty odpowiedzi,
+timeoutu, odtworzenia aplikacji i błędu przed commit używają osobnych połączeń
 i zatwierdzonego użytkownika testowego o losowym UUID.
 Po teście usuwane są jego historia, operacje, salda i konto.
 
@@ -278,6 +282,45 @@ Można je uruchomić osobno bez PostgreSQL:
 ```bash
 python -m pytest -q tests/test_nbp.py tests/test_rates.py
 ```
+
+### Wyniki testów odporności backendu
+
+Weryfikacja lokalna 2026-12-16, rewizja kodu i testów `44a1645`:
+`python -m pytest -q --tb=short` — **164 passed in 5.40s**, bez błędów.
+Wynik dotyczy tej rewizji, przed niniejszą aktualizacją dokumentacji.
+
+| Plik testów | Przypadki | Potwierdzony wynik |
+|---|---:|---|
+| `tests/test_connection_unavailable.py` | 3 | Brak połączenia przed wysłaniem nie zmienia bazy; po przywróceniu połączenia ten sam ID daje jeden efekt |
+| `tests/test_response_loss.py` | 3 | Utrata odpowiedzi po rzeczywistym commit pozwala odzyskać wynik, salda i historię bez duplikacji |
+| `tests/test_request_timeout.py` | 3 | Timeout klienta przed commit nie anuluje pracy serwera; przejściowy 404 nie oznacza odmowy; późniejszy wynik jest odzyskiwany |
+| `tests/test_application_restart.py` | 4 | Nowa instancja aplikacji odczytuje sukces lub odmowę z tej samej bazy; retry nie wymaga NBP i nie zmienia wyniku |
+| `tests/test_server_error_before_commit.py` | 3 | Błąd po flush, przed commit daje HTTP 500 i jawny rollback; ponowienie tego samego ID kończy się raz |
+
+Pierwsze, drugie, trzecie i piąte zestawy obejmują DEPOSIT, BUY i SELL.
+Odtworzenie aplikacji obejmuje dodatkowo odmowę z powodu braku środków.
+Razem to 16 przypadków uzupełniających wcześniejsze 148 testów.
+
+Uruchomienie wyłącznie powyższych scenariuszy, z katalogu backend:
+
+```bash
+python -m pytest -q tests/test_connection_unavailable.py tests/test_response_loss.py tests/test_request_timeout.py tests/test_application_restart.py tests/test_server_error_before_commit.py
+```
+
+Są to kontrolowane symulacje: błąd transportu klienta, zatrzymanie przed
+commit i wstrzyknięta awaria serwera. Korzystają z PostgreSQL, ale nie
+odtwarzają rzeczywistej sieci operatora ani zerwania gniazda TCP.
+Test odtworzenia aplikacji zamyka i tworzy jej instancję w tym samym
+procesie; nie sprawdza awaryjnego zabicia procesu ani restartu PostgreSQL.
+Timeout testowy jest deterministycznym limitem oczekiwania, a nie dowodem
+wdrożenia proponowanego timeoutu 10 sekund w aplikacji mobilnej.
+
+Backend nie implementuje lokalnego cache aplikacji, wykrywania sieci,
+prezentacji opóźnienia ani automatycznego retry klienta. Pełne scenariusze
+cache, offline i synchronizacji widoku wymagają testów z klientem mobilnym.
+HTTP 500 sam w sobie nie dowodzi rollback; ten konkretny test wstrzykuje
+błąd przed commit i osobno sprawdza wycofanie zmian. Przy nieznanym wyniku
+należy odczytać wynik operacji i zachować pierwotny ID przy ponowieniu.
 
 ### Zatrzymanie
 
@@ -419,8 +462,8 @@ Brak poprawnego tokenu powoduje 401 z kodem INVALID_ACCESS_TOKEN.
 Tabela wallet_balances ma klucz złożony (user_id, currency),
 kwotę NUMERIC(20,2), kontrolę nieujemności i zakaz NaN.
 Kod waluty musi składać się z trzech wielkich liter ASCII.
-Lista walut obsługiwanych w operacjach finansowych zostanie określona
-przy implementacji tych operacji.
+Zasilenia dotyczą PLN; wymiana obsługuje pary z PLN i walutą
+z aktualnej tabeli C NBP.
 
 ### POST /api/v1/wallet/deposits
 
