@@ -1,75 +1,120 @@
 @startuml
-title Backend — odczyt aktualnego kursu
+title Backend — odczyt bieżącej lub historycznej tabeli C
 
 actor "Klient API" as Client
-participant "RatesRouter" as Router
-participant "AuthService" as Auth
+participant "FastAPI / RatesRouter\ni obsługa wyjątków" as API
+participant "get_current_user\n(dependency)" as Identity
 participant "TokenProvider" as Tokens
+participant "AuthService" as Auth
+participant "UserRepository" as Users
+database "PostgreSQL" as DB
 participant "RateService" as Service
-participant "NbpClient" as NbpClient
+participant "NbpClient\nimplements RateProvider" as Provider
+participant "HTTPX Client" as HTTP
 participant "API NBP" as NBP
 
-Client -> Router : Żądanie kursu\n(token, kod waluty)
-Router -> Auth : authenticate(token)
-Auth -> Tokens : verify(token)
+Client -> API : GET /api/v1/rates/current\nlub /api/v1/rates/history/{publication_date}\nAuthorization: Bearer JWT
+API -> Identity : Weryfikacja dostępu (dependency routera)
 
-alt Token niepoprawny lub wygasły
-    Tokens --> Auth : Błąd tokenu
-    Auth --> Router : Brak uwierzytelnienia
-    Router --> Client : 401 Unauthorized
-else Tożsamość potwierdzona
-    Tokens --> Auth : user_id
-    Auth --> Router : Uwierzytelniony użytkownik
+alt Brak poświadczeń Bearer
+    Identity --> API : HTTPException 401
+    API --> Client : 401 INVALID_ACCESS_TOKEN\nWWW-Authenticate: Bearer
+else Poświadczenia dostępne
+    Identity -> Tokens : verify(token)
+    alt Token niepoprawny lub wygasły
+        Tokens --> Identity : InvalidAccessTokenError
+        Identity --> API : HTTPException 401
+        API --> Client : 401 INVALID_ACCESS_TOKEN
+    else Token poprawny
+        Tokens --> Identity : user_id
+        Identity -> Auth : get_current_user(user_id)
+        Auth -> Users : get_by_id(user_id)
+        Users -> DB : Odczyt użytkownika
+        DB --> Users : User albo brak
+        Users --> Auth : User albo brak
+        alt Użytkownik nie istnieje
+            Auth --> Identity : InvalidAccessTokenError
+            Identity --> API : HTTPException 401
+            API --> Client : 401 INVALID_ACCESS_TOKEN
+        else Użytkownik istnieje
+            Auth --> Identity : UserResponse
+            Identity --> API : UserResponse
 
-    Router -> Router : Walidacja formatu kodu waluty
+            alt Historyczna ścieżka z niepoprawnym formatem daty
+                API --> Client : 422 VALIDATION_ERROR\nBez wywołania NBP
+            else Bieżąca tabela lub poprawny format daty
+                alt GET /current
+                    API -> Service : get_current()
+                    Service -> Provider : get_current()
+                    Provider -> Provider : _get_table()
+                else GET /history/{publication_date}
+                    API -> Service : get_historical(publication_date)
+                    Service -> Service : Zakres 2002-01-02 .. dziś\nw Europe/Warsaw
+                    alt Data poza zakresem
+                        Service --> API : InvalidRateDateError
+                        API --> Client : 422 INVALID_RATE_DATE\nBez wywołania NBP
+                    else Data w zakresie
+                        Service -> Provider : get_historical(publication_date)
+                        Provider -> Provider : _get_table(publication_date)
+                    end
+                end
 
-    alt Niepoprawny format
-        Router --> Client : 422 — błąd walidacji
-    else Poprawny format
-        Router -> Service : get_current(currency)
-        Service -> Service : Sprawdzenie obsługiwanej waluty
-
-        alt Waluta nieobsługiwana
-            Service --> Router : Błąd waluty
-            Router --> Client : 422 — nieobsługiwana waluta
-        else Waluta obsługiwana
-            Service -> NbpClient : get_current(currency)
-            NbpClient -> NBP : HTTPS — pobranie kursu
-
-            alt Poprawna odpowiedź NBP
-                NBP --> NbpClient : Kurs i data obowiązywania
-                NbpClient -> NbpClient : Walidacja odpowiedzi\nMapowanie na model Rate
-                NbpClient --> Service : Rate
-                Service --> Router : Rate
-                Router --> Client : 200 — kurs i data obowiązywania
-            else Brak opublikowanego kursu
-                NBP --> NbpClient : Brak danych
-                NbpClient --> Service : RateNotFound
-                Service --> Router : Brak kursu
-                Router --> Client : 404 — kurs niedostępny
-            else Timeout, awaria lub niepoprawne dane NBP
-                NbpClient --> Service : ExternalDataUnavailable
-                Service --> Router : Niedostępność źródła
-                Router --> Client : 503 — źródło niedostępne
+                opt Wywołano _get_table
+                    Provider -> HTTP : GET https://api.nbp.pl/api/exchangerates/tables/c/\nlub .../tables/c/YYYY-MM-DD/\nAccept: application/json, timeout=5.0
+                    HTTP -> NBP : HTTPS bez JWT użytkownika
+                    alt Błąd transportu lub timeout (RequestError)
+                        HTTP --> Provider : RequestError
+                        Provider --> API : ExternalDataUnavailableError\nprzez RateService
+                        API --> Client : 503 NBP_UNAVAILABLE
+                    else Otrzymano odpowiedź HTTP
+                        NBP --> HTTP : Odpowiedź
+                        HTTP --> Provider : Response
+                        alt HTTP 404
+                            Provider --> API : RateNotFoundError przez RateService
+                            API --> Client : 404 RATE_NOT_FOUND
+                        else raise_for_status zgłasza HTTPStatusError
+                            Provider --> API : ExternalDataUnavailableError\nprzez RateService
+                            API --> Client : 503 NBP_UNAVAILABLE
+                        else Status nie powoduje błędu HTTP
+                            Provider -> Provider : JSON parse_float=Decimal\nDokładnie jedna tabela C, niepusta lista\nUnikalne kody walut, dodatnie skończone bid/ask\nbid <= ask; dla historii zgodna data publikacji
+                            alt Niepoprawny JSON lub dane
+                                Provider --> API : ExternalDataUnavailableError\nprzez RateService
+                                API --> Client : 503 NBP_UNAVAILABLE
+                            else Poprawne dane
+                                Provider --> Service : RatesResponse z listą CurrencyRate
+                                Service --> API : RatesResponse
+                                API --> Client : 200: source, table, table_number, effective_date\nrates: currency, bid, ask (Decimal jako tekst)
+                            end
+                        end
+                    end
+                end
             end
         end
     end
 end
 
-note over Router, Service
-  Odczyt nie zmienia sald ani historii operacji.
-  Backend odpowiada za format i znaczenie odpowiedzi API.
+note over API, DB
+  Diagram upraszcza wewnętrzną kolejność rozwiązywania zależności
+  i walidacji FastAPI; nie ustala priorytetu wielu jednoczesnych błędów.
+  Baza służy do sprawdzenia istnienia użytkownika.
+  Odczyt nie zmienia sald, historii ani wyników operacji.
 end note
 
-note over NbpClient, NBP
-  Granica zewnętrznego źródła danych.
-  Limit pojedynczej próby pobrania: 5 sekund.
-  Brak danych różni się od awarii źródła.
+note over Service, Provider
+  Endpointy zwracają całą tabelę C, bez parametru kodu waluty.
+  Bieżąca tabela oznacza ostatnią publikację, niekoniecznie dzisiejszą.
+  Limit wieku 7 dni dotyczy nowej wymiany, nie tego odczytu.
 end note
 
-note over Client, Router
-  Jeśli odpowiedź nie dotrze, odczyt można ponowić.
-  Nie powoduje to operacji finansowej.
+note over HTTP, NBP
+  5 sekund ogranicza poszczególne fazy oczekiwania HTTPX,
+  nie całkowity czas żądania. Klient jest współdzielony w lifespan.
+  Brak automatycznego retry, cache backendu i śledzenia przekierowań.
+end note
+
+note over Client, API
+  Odczyt można ponowić bez operacji finansowej.
+  Prezentacja błędu i reguły retry klienta są poza zakresem diagramu.
 end note
 
 @enduml
