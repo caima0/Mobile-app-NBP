@@ -1,127 +1,136 @@
 @startuml
-title Backend — wymiana waluty i odzyskanie wyniku
+title Backend — wymiana i odzyskanie wyniku zgodnie z implementacją
 
 actor "Klient API" as Client
-participant "OperationsRouter" as Router
-participant "AuthService" as Auth
-participant "OperationService" as Service
-participant "RateService" as Rates
-participant "UnitOfWork / Repozytoria" as UOW
+participant "FastAPI / WalletRouter\ni obsługa wyjątków" as API
+participant "get_current_user\nTokenProvider + AuthService" as Identity
+participant "ExchangeService" as Exchange
+participant "RateService / NbpClient" as Rates
+participant "API NBP" as NBP
+participant "ExchangeCalculator" as Calculator
+participant "SqlAlchemyUnitOfWork\ni repozytoria" as UOW
 database "PostgreSQL" as DB
+participant "OperationsRouter" as ResultAPI
+participant "OperationService" as Results
 
-Client -> Router : Wymiana\n(token, operation_id, waluty, kwota)
-Router -> Auth : authenticate(token)
+Client -> API : POST /api/v1/wallet/exchanges\nJWT, operation_id, source_currency, target_currency, source_amount
+API -> Identity : Weryfikacja JWT i istnienia użytkownika
+Identity --> API : UserResponse albo błąd
 
-alt Brak uwierzytelnienia
-    Auth --> Router : Błąd
-    Router --> Client : 401 Unauthorized
-else Użytkownik uwierzytelniony
-    Auth --> Router : user_id
-    Router -> Router : Walidacja schematu żądania
+alt Brak poprawnej tożsamości
+    API --> Client : 401 INVALID_ACCESS_TOKEN
+else Błąd schematu ExchangeRequest
+    API --> Client : 422 VALIDATION_ERROR\nBez operacji finansowej
+else Uwierzytelnione, poprawne żądanie
+    API -> Exchange : exchange(user.id, request)
+    Exchange -> Exchange : exchange_fingerprint(request)
+    Exchange -> UOW : operations.get(user_id, operation_id)
+    UOW -> DB : SELECT wynik właściciela
+    DB --> UOW : Operation albo brak
+    UOW --> Exchange : Operation albo brak
 
-    alt Niepoprawne dane
-        Router --> Client : 422 — błąd walidacji
-    else Poprawne dane
-        Router -> Service : exchange(user_id, request)
-        Service -> Service : Walidacja reguł wymiany\nObliczenie fingerprint parametrów
+    alt Zapis istnieje, typ lub fingerprint są inne
+        Exchange -> UOW : rollback()
+        Exchange --> API : OperationConflictError
+        API --> Client : 409 OPERATION_CONFLICT
+    else Zgodny zapisany wynik
+        Exchange -> UOW : rollback() — zamknięcie odczytu
+        Exchange --> API : ExchangeResult(http_status, response_body)
+        API --> Client : Pierwotny status i treść\nBez NBP i nowej wymiany
+    else Brak wyniku
+        Exchange -> UOW : rollback() — zamknięcie odczytu
+        Exchange -> Rates : get_current()
+        Rates -> NBP : HTTPS — ostatnia tabela C
+        NBP --> Rates : Tabela lub błąd źródła
 
-        Service -> UOW : get(user_id, operation_id)
-        UOW -> DB : Odczyt wyniku operacji
-        DB --> UOW : Wynik albo brak wyniku
-        UOW --> Service : Wynik albo brak wyniku
-
-        alt Wynik już istnieje
-            Service -> Service : Porównanie fingerprint
-            alt Parametry zgodne
-                Service --> Router : Zapisany wynik
-                Router --> Client : Wynik bez ponownej wymiany
-            else Parametry różne
-                Service --> Router : Konflikt identyfikatora
-                Router --> Client : 409 Conflict
+        alt ExternalDataUnavailableError lub RateNotFoundError
+            Rates --> Exchange : Wyjątek źródła
+            Exchange -> UOW : users.lock_by_id(user_id)
+            UOW -> DB : SELECT users FOR UPDATE\nNowa transakcja; oczekiwanie na blokadę
+            DB --> UOW : User
+            Exchange -> UOW : operations.get(user_id, operation_id)
+            UOW --> Exchange : Wynik równoległego żądania albo brak
+            note right of Exchange
+              _get_saved sprawdza typ i fingerprint.
+              Konflikt: rollback i 409 OPERATION_CONFLICT.
+            end note
+            Exchange -> UOW : rollback()
+            alt Zgodny wynik zdążył zostać zatwierdzony
+                Exchange --> API : Zapisany ExchangeResult
+                API --> Client : Pierwotny status i treść
+            else Nadal brak wyniku
+                Exchange --> API : Pierwotny wyjątek źródła po rollback
+                API --> Client : 404 RATE_NOT_FOUND lub 503 NBP_UNAVAILABLE\nBez nowej końcowej odmowy finansowej
             end
+        else Tabela pobrana
+            Rates --> Exchange : RatesResponse
+            Exchange -> UOW : users.lock_by_id(user_id)
+            UOW -> DB : SELECT users FOR UPDATE\nBlokada do commit / rollback
+            DB --> UOW : User
+            Exchange -> UOW : operations.get(user_id, operation_id)
+            UOW --> Exchange : Ponownie odczytany wynik albo brak
 
-        else Brak zapisanego wyniku
-            Service -> Rates : get_exchange_rate(source, target)
-
-            alt Kurs niedostępny lub niedopuszczalny
-                Rates --> Service : Błąd kursu
-                Service --> Router : Operacja niewykonana
-                Router --> Client : Rozpoznawalny błąd
-
-            else Kurs dostępny i dopuszczalny
-                Rates --> Service : Kurs i data obowiązywania
-
-                Service -> UOW : Rozpoczęcie transakcji
-                UOW -> DB : BEGIN
-
-                Service -> UOW : claim(user_id, operation_id, fingerprint)
-                UOW -> DB : Rezerwacja identyfikatora\nz ochroną przed współbieżnym duplikatem
-                DB --> UOW : Wynik rezerwacji
-                UOW --> Service : Nowa operacja / duplikat / konflikt
-
-                alt Duplikat lub konflikt wykryty przy claim
-                    Service -> UOW : rollback()
-                    UOW -> DB : ROLLBACK
-                    Service -> UOW : Odczyt zatwierdzonego wyniku\nw nowej transakcji
-                    UOW -> DB : SELECT wynik operacji
-                    DB --> UOW : Zapisany wynik i fingerprint
-                    UOW --> Service : Wynik
-                    Service --> Router : Ten sam wynik albo konflikt parametrów
-                    Router --> Client : Wynik bez ponownego wykonania albo 409
-
-                else Nowa operacja
-                    Service -> UOW : lock_balances(user_id, currencies)
-                    UOW -> DB : Blokada sald w ustalonej kolejności
-                    DB --> UOW : Salda
-                    UOW --> Service : Salda
-                    Service -> Service : Sprawdzenie środków\nObliczenia Decimal i zaokrąglenie
-
-                    alt Niewystarczające saldo
-                        Service -> UOW : save_result(REJECTED)
-                        UOW -> DB : Zapis odrzuconego wyniku
-                        Service -> UOW : commit()
-                        UOW -> DB : COMMIT
-                        DB --> UOW : Zatwierdzono
-                        UOW --> Service : Zatwierdzono
-                        Service --> Router : Odrzucona operacja
-                        Router --> Client : Błąd niewystarczających środków
-
-                    else Wystarczające saldo
-                        Service -> UOW : Zapis sald, transakcji\noraz wyniku SUCCEEDED
-                        UOW -> DB : UPDATE sald\nINSERT transakcji z kursem i czasem\nZapis wyniku operacji
-
-                        alt Błąd przed commit
-                            Service -> UOW : rollback()
-                            UOW -> DB : ROLLBACK
-                            Service --> Router : Błąd bez częściowej zmiany
-                            Router --> Client : Błąd usługi
-
-                        else Commit potwierdzony
-                            Service -> UOW : commit()
-                            UOW -> DB : COMMIT
-                            DB --> UOW : Zatwierdzono
-                            UOW --> Service : Zatwierdzono
-                            Service --> Router : Zapisany wynik SUCCEEDED
-                            Router ->x Client : Odpowiedź utracona w sieci
-
-                            note over Client
-                              Timeout: wynik nieznany.
-                              Nie oznacza anulowania.
-                            end note
-
-                            ... Ponowne połączenie ...
-
-                            Client -> Router : Sprawdzenie wyniku\n(token, ten sam operation_id)
-                            Router -> Auth : authenticate(token)
-                            Auth --> Router : user_id
-                            Router -> Service : get_result(user_id, operation_id)
-                            Service -> UOW : get(user_id, operation_id)
-                            UOW -> DB : Odczyt wyniku właściciela
-                            DB --> UOW : SUCCEEDED i zapisane dane
-                            UOW --> Service : Wynik
-                            Service --> Router : Potwierdzony wynik
-                            Router --> Client : Sukces odtworzony z bazy
+            alt Równoległy zapis ma inne parametry lub typ
+                Exchange -> UOW : rollback()
+                Exchange --> API : OperationConflictError
+                API --> Client : 409 OPERATION_CONFLICT
+            else Równoległy zapis ma zgodne parametry
+                Exchange -> UOW : rollback()
+                Exchange --> API : Zapisany ExchangeResult
+                API --> Client : Pierwotny status i treść
+            else Nadal nowa operacja
+                Exchange -> Exchange : Wiek tabeli 0–7 dni w Europe/Warsaw
+                alt Przyszła lub zbyt stara tabela
+                    Exchange -> UOW : rollback()
+                    Exchange --> API : ExternalDataUnavailableError
+                    API --> Client : 503 NBP_UNAVAILABLE\nBez końcowego wyniku operacji
+                else Dopuszczalna data tabeli
+                    Exchange -> Exchange : Wybór CurrencyRate waluty obcej
+                    opt Waluta występuje w tabeli
+                        Exchange -> Calculator : calculate(request, rate)
+                        Calculator --> Exchange : ExchangeCalculation albo błąd kwoty
+                        note right of Calculator
+                          BUY: source_amount / ask
+                          SELL: source_amount * bid
+                          Decimal, precyzja 60, ROUND_HALF_UP do 0,01.
+                        end note
+                        opt Obliczenia poprawne
+                            Exchange -> UOW : wallets.get_balance(user_id, source_currency)
+                            UOW --> Exchange : Saldo źródłowe albo brak
+                            opt Wystarczające środki
+                                Exchange -> UOW : wallets.get_balance(user_id, target_currency)
+                                UOW --> Exchange : Saldo docelowe albo brak
+                                Exchange -> Exchange : Obliczenie sald i kontrola limitu docelowego
+                            end
                         end
+                    end
+
+                    alt Odmowa biznesowa
+                        note right of Exchange
+                          422 UNSUPPORTED_CURRENCY
+                          409 EXCHANGE_AMOUNT_TOO_SMALL
+                          409 EXCHANGE_AMOUNT_LIMIT_EXCEEDED
+                          409 INSUFFICIENT_FUNDS
+                          409 BALANCE_LIMIT_EXCEEDED
+                        end note
+                        Exchange -> UOW : operations.add(REJECTED, status, response_body, error_code)
+                        Exchange -> UOW : commit()
+                        UOW -> DB : INSERT operations; COMMIT
+                        DB --> UOW : Zatwierdzono
+                        Exchange --> API : ExchangeResult odmowy
+                        API --> Client : Zapisany status 409 lub 422 i kod błędu\nBez zmian sald i historii
+                    else Operacja poprawna
+                        Exchange -> UOW : operations.add(SUCCEEDED, 201, response_body)
+                        Exchange -> UOW : flush()
+                        UOW -> DB : INSERT operations — jeszcze bez commit
+                        Exchange -> Exchange : Zmiana source.amount; zmiana target.amount\nlub wallets.add dla brakującego salda
+                        Exchange -> UOW : transactions.add(kurs, data, kwoty, transaction_id)
+                        Exchange -> UOW : commit()
+                        UOW -> DB : UPDATE / INSERT sald; INSERT transactions; COMMIT
+                        DB --> UOW : Zatwierdzono
+                        UOW --> Exchange : Commit zakończony
+                        Exchange --> API : ExchangeResult(201, response_body)
+                        API ->x Client : Odpowiedź 201 utracona
                     end
                 end
             end
@@ -129,25 +138,51 @@ else Użytkownik uwierzytelniony
     end
 end
 
-note over Service, DB
-  Sukces rozstrzyga backend na podstawie zatwierdzonej transakcji.
-  Zmiany sald, historia i wynik operacji są zapisywane atomowo.
-  Po niejednoznacznym błędzie commit wynik należy sprawdzić
-  w nowej transakcji; nie wolno zakładać rollback.
+note over Exchange, DB
+  Blokowany jest wiersz użytkownika, nie osobne salda.
+  Nie ma metod claim ani lock_balances. Po blokadzie ponownie
+  sprawdzany jest zapisany wynik. NBP jest wywoływany bez otwartej
+  transakcji odczytu i bez utrzymywania blokady użytkownika.
+  Jeśli zablokowany użytkownik już nie istnieje: rollback i 401.
+  Dowolny wyjątek wewnątrz exchange powoduje rollback i propagację.
+  Błąd przed commit nie pozostawia częściowych zmian; awaria techniczna
+  nie jest zapisywana jako REJECTED. Nieoczekiwany wyjątek daje HTTP 500.
+  Niejednoznaczny błąd podczas commit nie dowodzi wycofania operacji.
 end note
 
-note over Client, Service
-  Brak wyniku podczas sprawdzania nie dowodzi odrzucenia.
-  Poprzednie żądanie może nadal działać.
-  Retry zachowuje operation_id oraz parametry.
-  Następnie klient odświeża portfel i historię.
+... Odzyskanie połączenia po nieznanym wyniku ...
+
+Client -> ResultAPI : GET /api/v1/operations/{operation_id}\nJWT, pierwotny identyfikator
+ResultAPI -> Identity : Weryfikacja JWT i istnienia użytkownika
+Identity --> ResultAPI : UserResponse albo 401
+opt Użytkownik uwierzytelniony i poprawny UUID
+    ResultAPI -> Results : get_result(user.id, operation_id)
+    Results -> UOW : operations.get(user_id, operation_id)
+    UOW -> DB : SELECT wynik właściciela
+    DB --> UOW : Zatwierdzony wynik albo brak
+    UOW --> Results : Operation albo brak
+    alt Wynik widoczny
+        Results --> ResultAPI : OperationResultResponse
+        ResultAPI --> Client : 200, Cache-Control: no-store\nstatus SUCCEEDED lub REJECTED\nhttp_status i response_body pierwotnej operacji
+    else Brak widocznego wyniku (także obcy ID)
+        Results --> ResultAPI : OperationResultNotFoundError
+        ResultAPI --> Client : 404 OPERATION_RESULT_NOT_FOUND\nCache-Control: no-store
+    end
+end
+
+note over Client, Results
+  404 nie oznacza anulowania: oryginalne żądanie może nadal działać.
+  Wynik przechowuje tylko końcowy SUCCEEDED albo REJECTED, bez PENDING.
+  Odczyt wyniku nie wywołuje NBP i nie zmienia danych finansowych.
+  Retry POST zachowuje ten sam operation_id oraz parametry.
+  Nowe ID nie służy do obejścia nieznanego wyniku.
+  Po ustaleniu wyniku klient odświeża portfel i historię przez API.
+  Lokalny cache nie nadpisuje sald serwera.
 end note
 
-note over Rates
-  Integracja NBP odbywa się przed blokowaniem sald.
-  Wstępny odczyt wyniku pozwala obsłużyć zakończony
-  duplikat bez ponownego pobierania kursu.
-  claim ponownie sprawdza współbieżne wykonanie.
+note over API, Identity
+  Diagram upraszcza kolejność dependency injection i walidacji FastAPI;
+  nie rozstrzyga priorytetu jednocześnie błędnego JWT i payloadu.
 end note
 
 @enduml

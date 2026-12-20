@@ -1,5 +1,5 @@
 @startuml
-title Backend — model klas
+title Backend — klasy zgodne z implementacją (uproszczony widok)
 skinparam classAttributeIconSize 0
 hide empty members
 
@@ -27,24 +27,36 @@ package "Logika biznesowa" {
     class AuthService {
         +register(request)
         +login(request)
-        +authenticate(token): User
+        +get_current_user(user_id): UserResponse
     }
 
     class WalletService {
         +get_balances(user_id)
-        +get_history(user_id)
+    }
+
+    class HistoryService {
+        +get_history(user_id, pagination): HistoryResponse
+    }
+
+    class DepositService {
+        +deposit(user_id, request): DepositResult
+    }
+
+    class ExchangeService {
+        +exchange(user_id, request): ExchangeResult
+    }
+
+    class ExchangeCalculator {
+        +calculate(request, rate): ExchangeCalculation
     }
 
     class OperationService {
-        +deposit(user_id, request)
-        +exchange(user_id, request)
-        +get_result(user_id, operation_id)
+        +get_result(user_id, operation_id): OperationResultResponse
     }
 
     class RateService {
-        +get_current(currency): Rate
-        +get_historical(currency, date): Rate
-        +get_exchange_rate(source, target): Rate
+        +get_current(): RatesResponse
+        +get_historical(publication_date): RatesResponse
     }
 
     interface PasswordHasher {
@@ -63,6 +75,7 @@ package "Model domenowy" {
         id: UUID
         login: str
         password_hash: str
+        created_at: datetime
     }
 
     class WalletBalance {
@@ -72,19 +85,22 @@ package "Model domenowy" {
     }
 
     class Operation {
-        id: UUID
+        operation_id: UUID
         user_id: UUID
+        http_status: int
+        response_body: dict
         request_fingerprint: str
         type: OperationType
         status: OperationStatus
         created_at: datetime
-        completed_at: datetime?
+        completed_at: datetime
         error_code: str?
     }
 
     class Transaction {
         id: UUID
         operation_id: UUID
+        user_id: UUID
         source_currency: str?
         target_currency: str
         source_amount: Decimal?
@@ -94,12 +110,18 @@ package "Model domenowy" {
         executed_at: datetime
     }
 
-    class Rate {
+    class CurrencyRate <<Pydantic>> {
         currency: str
-        value: Decimal
+        bid: Decimal
+        ask: Decimal
+    }
+
+    class RatesResponse <<Pydantic>> {
+        source: NBP
+        table: C
+        table_number: str
         effective_date: date
-        fetched_at: datetime
-        source: str
+        rates: list[CurrencyRate]
     }
 
     enum OperationType {
@@ -116,25 +138,26 @@ package "Model domenowy" {
 
 package "Porty dostępu do danych" {
     interface UserRepository {
+        +get_by_id(user_id): User
+        +lock_by_id(user_id): User
         +get_by_login(login): User
         +add(user)
     }
 
     interface WalletRepository {
         +get_balances(user_id)
-        +lock_balances(user_id, currencies)
-        +save(balance)
+        +get_balance(user_id, currency)
+        +add(balance)
     }
 
     interface OperationRepository {
-        +claim(user_id, operation_id, fingerprint)
         +get(user_id, operation_id): Operation
-        +save_result(operation)
+        +add(operation)
     }
 
     interface TransactionRepository {
         +add(transaction)
-        +get_history(user_id)
+        +get_history(user_id, limit, offset)
     }
 
     interface UnitOfWork {
@@ -142,13 +165,14 @@ package "Porty dostępu do danych" {
         +wallets: WalletRepository
         +operations: OperationRepository
         +transactions: TransactionRepository
+        +flush()
         +commit()
         +rollback()
     }
 
     interface RateProvider {
-        +get_current(currency): Rate
-        +get_historical(currency, date): Rate
+        +get_current(): RatesResponse
+        +get_historical(publication_date): RatesResponse
     }
 }
 
@@ -168,8 +192,11 @@ AuthRouter ..> LoginRequest
 WalletRouter ..> WalletService
 RatesRouter ..> RateService
 OperationsRouter ..> OperationService
-OperationsRouter ..> DepositRequest
-OperationsRouter ..> ExchangeRequest
+WalletRouter ..> DepositRequest
+WalletRouter ..> ExchangeRequest
+WalletRouter ..> DepositService
+WalletRouter ..> ExchangeService
+WalletRouter ..> HistoryService
 
 WalletRouter ..> AuthService : identyfikacja użytkownika
 RatesRouter ..> AuthService : identyfikacja użytkownika
@@ -177,10 +204,16 @@ OperationsRouter ..> AuthService : identyfikacja użytkownika
 
 AuthService ..> UnitOfWork
 AuthService ..> PasswordHasher
-AuthService ..> TokenProvider
 WalletService ..> UnitOfWork
 OperationService ..> UnitOfWork
-OperationService ..> RateService
+HistoryService ..> UnitOfWork
+DepositService ..> UnitOfWork
+ExchangeService ..> UnitOfWork
+ExchangeService ..> RateService
+ExchangeService ..> ExchangeCalculator
+ExchangeCalculator ..> CurrencyRate
+RateService ..> RatesResponse
+RatesResponse *-- CurrencyRate
 RateService ..> RateProvider
 
 SqlAlchemyUnitOfWork ..|> UnitOfWork
@@ -210,12 +243,15 @@ end note
 note bottom of OperationRepository
   Identyfikator operacji jest unikalny
   w obrębie użytkownika.
-  claim zapewnia ochronę również
-  przy równoczesnych duplikatach.
+  Serwisy finansowe blokują wiersz użytkownika
+  przez UserRepository.lock_by_id i ponownie
+  sprawdzają wynik przed zmianą sald.
   Inne parametry tego samego ID oznaczają konflikt.
 end note
 
 note bottom of OperationStatus
+  OperationType i OperationStatus pokazują dozwolone wartości,
+  nie osobne klasy Enum w kodzie.
   Model przechowuje wyniki końcowe.
   Brak wyniku nie oznacza odrzucenia:
   poprzedni request może nadal być przetwarzany.
@@ -231,6 +267,23 @@ note bottom of RateProvider
   Granica integracji z API NBP.
   Awaria źródła nie może powodować
   częściowej zmiany sald.
+end note
+
+note top of AuthRouter
+  Nazwy *Router oznaczają moduły APIRouter, nie klasy Python.
+  get_current_user (dependency) weryfikuje JWT przez TokenProvider,
+  a następnie pobiera użytkownika przez AuthService.
+  Router logowania wydaje token przez TokenProvider.
+end note
+
+note bottom of UserRepository
+  SELECT FOR UPDATE użytkownika serializuje operacje finansowe.
+  Nie ma metod claim ani lock_balances.
+end note
+
+note bottom of RatesResponse
+  Kursy są modelami odpowiedzi, nie tabelami PostgreSQL.
+  Widok pomija część schematów odpowiedzi i klas pomocniczych.
 end note
 
 @enduml
