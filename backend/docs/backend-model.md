@@ -10,9 +10,10 @@ osoby realizującej frontend.
 Opis oraz diagram klas odzwierciedlają obecną implementację backendu.
 Diagram jest uproszczonym widokiem odpowiedzialności; nazwy *Router
 odnoszą się do modułów APIRouter, nie klas Python.
-Diagramy sekwencji read-rates.puml i exchange.puml pozostają szkicami
-projektowymi i wymagają osobnej aktualizacji; nie stanowią jeszcze
-dokładnego opisu wywołań aktualnego kodu.
+Diagramy sekwencji read-rates.puml i exchange.puml odzwierciedlają
+obecny przepływ odczytu kursów, wymiany i odzyskiwania wyniku.
+Upraszczają wewnętrzną kolejność rozwiązywania zależności i walidacji
+FastAPI; nie rozstrzygają priorytetu jednoczesnych błędów żądania.
 
 ## 2. Źródła diagramów
 
